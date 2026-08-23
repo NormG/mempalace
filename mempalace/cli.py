@@ -27,6 +27,7 @@ Commands:
     mempalace mesh pair ...               Admit a peer after confirming its fingerprint
     mempalace mesh members                List the local membership set
     mempalace mesh listen                 TLS listener: join offers + member ping
+    mempalace mesh discover               mDNS address hints (not membership)
 
 Examples:
     mempalace init ~/projects/my_app
@@ -3281,6 +3282,13 @@ def main():
     p_mesh_listen.add_argument("--host", default="0.0.0.0", help="Bind address")
     p_mesh_listen.add_argument("--port", type=int, default=17832, help="TCP port (default 17832)")
     p_mesh_listen.add_argument("--json", action="store_true", help="JSON output")
+    p_mesh_discover = mesh_sub.add_parser(
+        "discover", help="Browse mDNS _mempalace hints (not membership)"
+    )
+    p_mesh_discover.add_argument(
+        "--timeout", type=float, default=2.0, help="Browse seconds (default 2)"
+    )
+    p_mesh_discover.add_argument("--json", action="store_true", help="JSON output")
     p_mesh_join = mesh_sub.add_parser(
         "join", help="Offer this identity to a listener; both sides go pending"
     )

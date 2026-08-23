@@ -25,6 +25,7 @@ def run_mesh_command(args) -> None:
         "members": lambda: _mesh_members(as_json),
         "pending": lambda: _mesh_pending(as_json),
         "listen": lambda: _mesh_listen(args, as_json),
+        "discover": lambda: _mesh_discover(args, as_json),
         "join": lambda: _mesh_join(args, as_json),
         "ping": lambda: _mesh_ping(args, as_json),
     }
@@ -182,6 +183,7 @@ def _mesh_pending(as_json: bool) -> None:
 
 def _mesh_listen(args, as_json: bool) -> None:
     from .mesh_identity import get_identity
+    from .mesh_mdns import advertise
     from .mesh_server import DEFAULT_MESH_PORT, start_mesh_server
 
     host = getattr(args, "host", None) or "0.0.0.0"
@@ -189,16 +191,66 @@ def _mesh_listen(args, as_json: bool) -> None:
     get_identity(create=False)
     httpd = start_mesh_server(host, port)
     bound = httpd.server_address[1]
+    mdns = None
+    mdns_error = None
+    try:
+        mdns = advertise(host, bound)
+    except Exception as exc:  # noqa: BLE001 — discovery must not take down the listener
+        mdns_error = str(exc)
+    payload = {"listening": f"{host}:{bound}", "mdns": mdns_error is None}
+    if mdns_error:
+        payload["mdns_error"] = mdns_error
     if as_json:
-        print(json.dumps({"listening": f"{host}:{bound}"}, ensure_ascii=False), flush=True)
+        print(json.dumps(payload, ensure_ascii=False), flush=True)
     else:
         print(f"  listening {host}:{bound}", flush=True)
         print("  POST /mesh/join queues pending. GET /mesh/ping is members only.")
+        if mdns_error:
+            print(f"  mDNS advertise failed (join still works by host:port): {mdns_error}")
+        else:
+            print("  mDNS: _mempalace._tcp and _mempalace._udp advertised as untrusted hints")
     try:
         httpd._mesh_thread.join()  # type: ignore[attr-defined]
     except KeyboardInterrupt:
         httpd.shutdown()
+        if mdns is not None:
+            mdns.close()
         print("  mesh listen stopped")
+    else:
+        if mdns is not None:
+            mdns.close()
+
+
+def _mesh_discover(args, as_json: bool) -> None:
+    from .mesh_mdns import browse
+
+    timeout_s = float(getattr(args, "timeout", None) or 2.0)
+    hints = browse(timeout_s=timeout_s)
+    payload = {
+        "hints": [
+            {
+                "name": h.name,
+                "fingerprint": h.fingerprint,
+                "public_key_hex": h.public_key_hex,
+                "host": h.host,
+                "port": h.port,
+                "service": h.service,
+                "trusted": False,
+            }
+            for h in hints
+        ]
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+    if not hints:
+        print("  discover: no _mempalace listeners (mDNS hint only)")
+        return
+    print(f"  discover: {len(hints)} hint(s) — not members")
+    for hint in hints:
+        print(f"    {hint.name:12}  {hint.host}:{hint.port}  fp {hint.fingerprint}")
+    print("  Join with: mempalace mesh join --to HOST:PORT")
+    print("  Then pair with a confirmed fingerprint. Discovery is not admission.")
 
 
 def _mesh_join(args, as_json: bool) -> None:

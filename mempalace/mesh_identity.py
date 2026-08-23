@@ -7,10 +7,11 @@ the palace directory (palaces get copied; identity keys must not).
 Membership is the list of public keys a human admitted after confirming
 the fingerprint in person.
 
-This module does not open sockets. Mutual crypto on ``request()`` is
-Phase 2. mDNS is Phase 3. Revocation as a mesh op is Phase 5. The
-logstream ``rep_<hex>`` id in ``replica.json`` stays until an alias op
-lands (RFC 004 Appendix A.4).
+Join offers (Phase 2) land in ``pending.json``: an unverified node may
+deliver a signed pubkey over TLS, but that is not membership. Admit is
+still ``pair_member`` with a confirmed fingerprint. mDNS is Phase 3.
+Revocation as a mesh op is Phase 5. The logstream ``rep_<hex>`` id in
+``replica.json`` stays until an alias op lands (RFC 004 Appendix A.4).
 """
 
 from __future__ import annotations
@@ -40,12 +41,14 @@ from .config import sanitize_name
 
 IDENTITY_SCHEMA = "mempalace.mesh.identity.v1"
 MEMBERS_SCHEMA = "mempalace.mesh.members.v1"
+PENDING_SCHEMA = "mempalace.mesh.pending.v1"
 ALGORITHM = "Ed25519"
 SPEC = "RFC 8032"
 
 SEED_FILENAME = "ed25519.seed"
 IDENTITY_FILENAME = "identity.json"
 MEMBERS_FILENAME = "members.json"
+PENDING_FILENAME = "pending.json"
 
 _PUBKEY_HEX_LEN = 64
 _FINGERPRINT_HEX_LEN = 16
@@ -71,6 +74,15 @@ class MeshMember:
     admitted_at: str
     admitted_by: str
     fingerprint: str
+
+
+@dataclass(frozen=True)
+class PendingOffer:
+    public_key_hex: str
+    name: str
+    fingerprint: str
+    offered_at: str
+    source_hint: str
 
 
 def mesh_dir() -> Path:
@@ -339,7 +351,77 @@ def pair_member(
         fingerprint=expected_fp,
     )
     _write_members([*members, member])
+    drop_pending(peer_hex)
     return member
+
+
+def list_pending() -> list[PendingOffer]:
+    """Join offers that are not members. Empty list when the file is absent."""
+    path = mesh_dir() / PENDING_FILENAME
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        raw = data["offers"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise MeshIdentityError(f"{path} is malformed: {exc}") from None
+    if not isinstance(raw, list):
+        raise MeshIdentityError(f"{path}: 'offers' must be a list")
+    return [_pending_from_dict(item, path) for item in raw]
+
+
+def pending_by_name(name: str) -> PendingOffer:
+    """Return the single pending offer for ``name``, or fail loudly."""
+    want = sanitize_name(name, field_name="name")
+    matches = [offer for offer in list_pending() if offer.name == want]
+    if not matches:
+        raise MeshIdentityError(f"no pending join offer named {want!r}")
+    if len(matches) > 1:
+        raise MeshIdentityError(
+            f"multiple pending offers named {want!r}; pass --pubkey to disambiguate"
+        )
+    return matches[0]
+
+
+def queue_pending(
+    *,
+    name: str,
+    public_key_hex: str,
+    source_hint: str = "",
+) -> PendingOffer:
+    """Record a signed join offer. Does not admit the key."""
+    identity = get_identity(create=False)
+    peer_name = sanitize_name(name, field_name="name")
+    peer_hex = normalize_public_key(public_key_hex)
+    if peer_hex == identity.public_key_hex:
+        raise MeshIdentityError("refusing to queue this machine as a pending peer")
+    if is_member(peer_hex):
+        raise MeshIdentityError(f"{peer_name} is already a member")
+    offer = PendingOffer(
+        public_key_hex=peer_hex,
+        name=peer_name,
+        fingerprint=fingerprint(peer_hex),
+        offered_at=_now_iso(),
+        source_hint=str(source_hint or ""),
+    )
+    offers = [existing for existing in list_pending() if existing.public_key_hex != peer_hex]
+    _write_pending([*offers, offer])
+    return offer
+
+
+def drop_pending(public_key_hex: str) -> None:
+    """Remove a pending offer after admit or explicit reject. No-op if absent."""
+    try:
+        peer_hex = normalize_public_key(public_key_hex)
+    except MeshIdentityError:
+        return
+    offers = [offer for offer in list_pending() if offer.public_key_hex != peer_hex]
+    if not offers:
+        path = mesh_dir() / PENDING_FILENAME
+        if path.exists():
+            path.unlink()
+        return
+    _write_pending(offers)
 
 
 def sign_utf8(message: str) -> bytes:
@@ -415,6 +497,54 @@ def _write_members(members: list[MeshMember]) -> None:
     }
     _atomic_write_text(
         directory / MEMBERS_FILENAME,
+        json.dumps(payload, indent=2) + "\n",
+        mode=0o644,
+    )
+
+
+def _pending_from_dict(item: object, path: Path) -> PendingOffer:
+    if not isinstance(item, dict):
+        raise MeshIdentityError(f"{path}: every offer must be an object")
+    try:
+        public_key_hex = normalize_public_key(item["public_key_hex"])
+        name = sanitize_name(str(item["name"]), field_name="name")
+        offered_at = item["offered_at"]
+        source_hint = str(item.get("source_hint") or "")
+    except (KeyError, TypeError, MeshIdentityError) as exc:
+        raise MeshIdentityError(f"{path}: offer is malformed ({exc})") from None
+    if not isinstance(offered_at, str) or not offered_at:
+        raise MeshIdentityError(f"{path}: offered_at must be a string")
+    computed = fingerprint(public_key_hex)
+    stored_fp = item.get("fingerprint")
+    if stored_fp is not None and normalize_fingerprint(str(stored_fp)) != computed:
+        raise MeshIdentityError(f"{path}: fingerprint for {name!r} does not match public key")
+    return PendingOffer(
+        public_key_hex=public_key_hex,
+        name=name,
+        fingerprint=computed,
+        offered_at=offered_at,
+        source_hint=source_hint,
+    )
+
+
+def _write_pending(offers: list[PendingOffer]) -> None:
+    directory = mesh_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": PENDING_SCHEMA,
+        "offers": [
+            {
+                "public_key_hex": o.public_key_hex,
+                "name": o.name,
+                "fingerprint": o.fingerprint,
+                "offered_at": o.offered_at,
+                "source_hint": o.source_hint,
+            }
+            for o in offers
+        ],
+    }
+    _atomic_write_text(
+        directory / PENDING_FILENAME,
         json.dumps(payload, indent=2) + "\n",
         mode=0o644,
     )

@@ -16,12 +16,15 @@ from mempalace.mesh_identity import (
     get_identity,
     is_member,
     list_members,
+    list_pending,
     load_identity,
     load_private_key,
     mesh_dir,
     normalize_fingerprint,
     normalize_public_key,
     pair_member,
+    pending_by_name,
+    queue_pending,
     sign_utf8,
     verify_utf8,
 )
@@ -204,6 +207,28 @@ class TestSign:
         assert not verify_utf8(identity.public_key_hex, "pair-offer-tampered", sig)
 
 
+class TestPending:
+    def test_queue_is_not_membership(self, mesh_home, tmp_path, monkeypatch):
+        create_identity(host="verona1")
+        peer, _ = _peer_identity(tmp_path, monkeypatch, "verona4")
+        offer = queue_pending(name="verona4", public_key_hex=peer.public_key_hex)
+        assert offer.fingerprint == peer.fingerprint
+        assert not is_member(peer.public_key_hex)
+        assert pending_by_name("verona4").public_key_hex == peer.public_key_hex
+
+    def test_pair_clears_pending(self, mesh_home, tmp_path, monkeypatch):
+        create_identity(host="verona1")
+        peer, _ = _peer_identity(tmp_path, monkeypatch, "verona4")
+        queue_pending(name="verona4", public_key_hex=peer.public_key_hex)
+        pair_member(
+            name="verona4",
+            public_key_hex=peer.public_key_hex,
+            confirm_fingerprint=peer.fingerprint,
+        )
+        assert is_member(peer.public_key_hex)
+        assert list_pending() == []
+
+
 class TestCli:
     def test_identity_pair_members(self, mesh_home, tmp_path, monkeypatch, capsys):
         from mempalace.cli import cmd_mesh
@@ -235,6 +260,26 @@ class TestCli:
         cmd_mesh(SimpleNamespace(mesh_action="members", json=True))
         listing = json.loads(capsys.readouterr().out)
         assert [m["name"] for m in listing["members"]] == ["verona1", "verona3"]
+
+    def test_pair_from_pending_without_pubkey(self, mesh_home, tmp_path, monkeypatch, capsys):
+        from mempalace.cli import cmd_mesh
+
+        cmd_mesh(SimpleNamespace(mesh_action="identity", host="verona1", json=True))
+        capsys.readouterr()
+        peer, _ = _peer_identity(tmp_path, monkeypatch, "verona4")
+        queue_pending(name="verona4", public_key_hex=peer.public_key_hex, source_hint="test")
+        cmd_mesh(
+            SimpleNamespace(
+                mesh_action="pair",
+                name="verona4",
+                pubkey=None,
+                confirm_fingerprint=peer.fingerprint,
+                json=True,
+            )
+        )
+        admitted = json.loads(capsys.readouterr().out)
+        assert admitted["admitted"]["name"] == "verona4"
+        assert list_pending() == []
 
     def test_pair_wrong_fingerprint_exits(self, mesh_home, tmp_path, monkeypatch):
         from mempalace.cli import cmd_mesh

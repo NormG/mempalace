@@ -156,14 +156,18 @@ def get_transport(palace_path: str) -> Transport:
     ``meshguard`` is reserved: selecting it before the binding lands
     fails loudly rather than silently degrading to bearer tokens —
     a user who asked for mesh-identity auth must never unknowingly
-    run on the token model.
+    run on the token model. ``mesh`` is the Phase 2 Ed25519/TLS listener.
     """
     selected = (os.environ.get("MEMPALACE_TRANSPORT") or "https").strip().lower()
     if selected == "https":
         return HttpsBearerTransport(palace_path)
+    if selected == "mesh":
+        from .mesh_server import MeshHttpsTransport
+
+        return MeshHttpsTransport(palace_path)
     if selected == "meshguard":
         raise NotImplementedError(
             "MEMPALACE_TRANSPORT=meshguard is reserved for the MeshGuard binding "
             "(RFC 004 transport seam); it has not shipped yet"
         )
-    raise ValueError(f"unknown MEMPALACE_TRANSPORT {selected!r} (expected: https, meshguard)")
+    raise ValueError(f"unknown MEMPALACE_TRANSPORT {selected!r} (expected: https, mesh, meshguard)")

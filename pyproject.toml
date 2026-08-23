@@ -47,6 +47,10 @@ dependencies = [
     # _extract_content_date keeps working if upstream kubernetes drops the
     # dependency. Per PR #1584 review (Igor, 2026-05-22).
     "python-dateutil>=2.8",
+    # Layer 1 Phase 1: Ed25519 (RFC 8032) device identity and physical pairing.
+    # Declared explicitly so mesh mint/verify does not depend on a transitive
+    # chromadb pin.
+    "cryptography>=42,<47",
 ]
 
 [project.urls]

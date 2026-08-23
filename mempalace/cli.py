@@ -22,6 +22,9 @@ Commands:
     mempalace wake-up                     Show L0 + L1 wake-up context
     mempalace wake-up --wing my_app       Wake-up for a specific project
     mempalace status                      Show what's been filed
+    mempalace mesh identity               Mint/show this machine's Ed25519 mesh key
+    mempalace mesh pair ...               Admit a peer after confirming its fingerprint
+    mempalace mesh members                List the local membership set
 
 Examples:
     mempalace init ~/projects/my_app
@@ -1793,6 +1796,117 @@ def _logstream_watch(ls, args, as_json):
         _logstream_fail(str(exc), as_json)
 
 
+def cmd_mesh(args):
+    """Ed25519 node identity and physical pairing (Layer 1 Phase 1)."""
+    import json
+
+    from .mesh_identity import (
+        IDENTITY_FILENAME,
+        SEED_FILENAME,
+        MeshIdentityError,
+        create_identity,
+        get_identity,
+        list_members,
+        load_identity,
+        mesh_dir,
+        pair_member,
+    )
+
+    as_json = getattr(args, "json", False)
+
+    def _fail(message: str) -> None:
+        if as_json:
+            print(json.dumps({"error": message}, ensure_ascii=False))
+        else:
+            print(f"  mesh: {message}", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        if args.mesh_action == "identity":
+            directory = mesh_dir()
+            if (directory / IDENTITY_FILENAME).exists() or (directory / SEED_FILENAME).exists():
+                identity = load_identity()
+                existed = True
+            else:
+                identity = create_identity(host=getattr(args, "host", None))
+                existed = False
+            payload = {
+                "host": identity.host,
+                "algorithm": "Ed25519",
+                "spec": "RFC 8032",
+                "public_key_hex": identity.public_key_hex,
+                "fingerprint": identity.fingerprint,
+                "created_at": identity.created_at,
+                "minted": not existed,
+            }
+            if as_json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+                return
+            verb = "Mesh identity (existing)" if existed else "Mesh identity minted"
+            print(f"  {verb}")
+            print(f"  host:         {identity.host}")
+            print("  algorithm:    Ed25519 (RFC 8032)")
+            print(f"  public_key:   {identity.public_key_hex}")
+            print(f"  fingerprint:  {identity.fingerprint}")
+            print()
+            print("  Read the fingerprint aloud. Admit a peer with:")
+            print("    mempalace mesh pair --name HOST --pubkey HEX --confirm-fingerprint FP")
+            print("  Membership is keys, not Ethernet. No packets leave this machine yet.")
+        elif args.mesh_action == "pair":
+            member = pair_member(
+                name=args.name,
+                public_key_hex=args.pubkey,
+                confirm_fingerprint=args.confirm_fingerprint,
+            )
+            members = list_members()
+            payload = {
+                "admitted": {
+                    "name": member.name,
+                    "public_key_hex": member.public_key_hex,
+                    "fingerprint": member.fingerprint,
+                    "role": member.role,
+                    "admitted_at": member.admitted_at,
+                    "admitted_by": member.admitted_by,
+                },
+                "member_count": len(members),
+            }
+            if as_json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+                return
+            print(f"  admitted {member.name}  fp {member.fingerprint}")
+            print(f"  membership: {len(members)} key(s) on this machine")
+            print("  Repeat on every box until all four pubkeys are present.")
+        elif args.mesh_action == "members":
+            identity = get_identity(create=False)
+            members = list_members()
+            payload = {
+                "self": identity.host,
+                "members": [
+                    {
+                        "name": m.name,
+                        "role": m.role,
+                        "public_key_hex": m.public_key_hex,
+                        "fingerprint": m.fingerprint,
+                        "admitted_by": m.admitted_by,
+                        "admitted_at": m.admitted_at,
+                    }
+                    for m in members
+                ],
+            }
+            if as_json:
+                print(json.dumps(payload, indent=2, ensure_ascii=False))
+                return
+            print(f"  self: {identity.host}  fp {identity.fingerprint}")
+            print(f"  members: {len(members)}")
+            for member in members:
+                mark = " (this machine)" if member.role == "self" else ""
+                print(f"    {member.name:12}  {member.fingerprint}  {member.admitted_by}{mark}")
+        else:
+            _fail(f"unknown mesh action {args.mesh_action!r}")
+    except MeshIdentityError as exc:
+        _fail(str(exc))
+
+
 def cmd_logstream(args):
     import json
 
@@ -3225,6 +3339,39 @@ def main():
         help="Storage backend to use for status (default: config/env/detected/chroma)",
     )
 
+    # mesh (Layer 1 Phase 1 — Ed25519 identity + physical pairing)
+    p_mesh = sub.add_parser(
+        "mesh",
+        help="Ed25519 node identity and physical pairing (Layer 1). No packets.",
+    )
+    mesh_sub = p_mesh.add_subparsers(dest="mesh_action")
+    p_mesh_identity = mesh_sub.add_parser(
+        "identity",
+        help="Mint or show this machine's Ed25519 mesh identity",
+    )
+    p_mesh_identity.add_argument(
+        "--host",
+        default=None,
+        help="Human label for this machine (default: hostname)",
+    )
+    p_mesh_identity.add_argument("--json", action="store_true", help="JSON output")
+    p_mesh_pair = mesh_sub.add_parser(
+        "pair",
+        help="Admit a peer after confirming its fingerprint in person",
+    )
+    p_mesh_pair.add_argument("--name", required=True, help="Peer hostname, e.g. verona3")
+    p_mesh_pair.add_argument(
+        "--pubkey", required=True, help="Peer's 64-char Ed25519 public key hex"
+    )
+    p_mesh_pair.add_argument(
+        "--confirm-fingerprint",
+        required=True,
+        help="Fingerprint read off the other machine (xxxx-xxxx-xxxx-xxxx)",
+    )
+    p_mesh_pair.add_argument("--json", action="store_true", help="JSON output")
+    p_mesh_members = mesh_sub.add_parser("members", help="List the local membership set")
+    p_mesh_members.add_argument("--json", action="store_true", help="JSON output")
+
     # logstream (RFC 003 agent coordination)
     p_logstream = sub.add_parser(
         "logstream",
@@ -3486,6 +3633,13 @@ def main():
             p_logstream.print_help()
             return
         cmd_logstream(args)
+        return
+
+    if args.command == "mesh":
+        if not getattr(args, "mesh_action", None):
+            p_mesh.print_help()
+            return
+        cmd_mesh(args)
         return
 
     if args.command == "artifact":

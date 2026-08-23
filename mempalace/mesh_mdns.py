@@ -18,6 +18,30 @@ from .mesh_identity import get_identity
 TCP_SERVICE = "_mempalace._tcp.local."
 UDP_SERVICE = "_mempalace._udp.local."
 _BROWSE_S = 2.0
+# Default-route probes follow VPN. Skip tunnels, container bridges, and CGNAT.
+_SKIP_IFACE_PREFIXES = (
+    "docker",
+    "br-",
+    "br0",
+    "bridge",
+    "veth",
+    "virbr",
+    "cni",
+    "flannel",
+    "lxc",
+    "nord",
+    "wg",
+    "tun",
+    "tap",
+    "tailscale",
+    "zt",
+    "utun",
+    "awdl",
+    "llw",
+    "anpi",
+    "vnet",
+    "vmnet",
+)
 
 
 @dataclass(frozen=True)
@@ -31,30 +55,99 @@ class MeshHint:
     trusted: bool = False
 
 
+def _is_loopback_iface(name: str) -> bool:
+    n = (name or "").strip().lower()
+    return n == "lo" or n == "loopback" or (n.startswith("lo") and n[2:].isdigit())
+
+
+def _is_skipped_iface(name: str) -> bool:
+    n = (name or "").strip().lower()
+    if not n or _is_loopback_iface(n):
+        return True
+    return n.startswith(_SKIP_IFACE_PREFIXES)
+
+
+def _is_unusable_ipv4(ip: str) -> bool:
+    try:
+        packed = socket.inet_aton(ip)
+    except OSError:
+        return True
+    a, b = packed[0], packed[1]
+    if a == 127 or a == 0 or a >= 224:
+        return True
+    if a == 169 and b == 254:
+        return True
+    if a == 100 and 64 <= b <= 127:
+        return True
+    if a == 172 and b == 17:
+        return True
+    return False
+
+
+def _hint_rank(ip: str) -> tuple[int, str]:
+    try:
+        packed = socket.inet_aton(ip)
+    except OSError:
+        return (9, ip)
+    a, b = packed[0], packed[1]
+    if a == 192 and b == 168:
+        return (0, ip)
+    if a == 172 and 16 <= b <= 31:
+        return (1, ip)
+    if a == 10:
+        return (2, ip)
+    return (3, ip)
+
+
+def _iface_ipv4_pairs() -> list[tuple[str, str]]:
+    """(interface name, IPv4) for adapters that are not tunnels or bridges."""
+    from ifaddr import get_adapters
+
+    pairs: list[tuple[str, str]] = []
+    for adapter in get_adapters():
+        names = [n for n in (adapter.name or "", adapter.nice_name or "") if n]
+        if not names or any(_is_skipped_iface(n) for n in names):
+            continue
+        label = names[0]
+        for ipinfo in adapter.ips:
+            addr = ipinfo.ip
+            if not isinstance(addr, str):
+                continue
+            pairs.append((label, addr))
+    return pairs
+
+
+def _lan_ips_from_ifaces(pairs: list[tuple[str, str]]) -> list[str]:
+    found: list[str] = []
+    for name, ip in pairs:
+        if _is_skipped_iface(name) or _is_unusable_ipv4(ip):
+            continue
+        if ip not in found:
+            found.append(ip)
+    found.sort(key=_hint_rank)
+    return found
+
+
 def lan_ipv4_addresses(bind_host: str) -> list[str]:
-    """Addresses to publish. Loopback only when the listener is loopback."""
+    """LAN-facing IPv4 hints. Never the default route (VPN) or loopback."""
     bind = (bind_host or "").strip().lower()
     if bind in ("127.0.0.1", "localhost", "::1"):
         return ["127.0.0.1"]
-    found: list[str] = []
-    try:
-        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    if bind not in ("", "0.0.0.0", "*", "::", "[::]"):
         try:
-            probe.connect(("1.1.1.1", 80))
-            found.append(probe.getsockname()[0])
-        finally:
-            probe.close()
-    except OSError:
-        pass
-    hostname = socket.gethostname()
-    try:
-        for info in socket.getaddrinfo(hostname, None, socket.AF_INET, socket.SOCK_STREAM):
-            ip = info[4][0]
-            if not ip.startswith("127.") and ip not in found:
-                found.append(ip)
-    except socket.gaierror:
-        pass
-    return found or ["127.0.0.1"]
+            socket.inet_aton(bind)
+        except OSError:
+            pass
+        else:
+            return [bind]
+    return _lan_ips_from_ifaces(_iface_ipv4_pairs()) or ["127.0.0.1"]
+
+
+def preferred_hint_ip(addresses: list[str]) -> str:
+    usable = [ip for ip in addresses if ip and not _is_unusable_ipv4(ip)]
+    if not usable:
+        return addresses[0] if addresses else ""
+    return sorted(usable, key=_hint_rank)[0]
 
 
 def _txt(identity, port: int) -> dict[bytes, bytes]:
@@ -83,9 +176,10 @@ def _info(service: str, identity, port: int, addresses: list[str]) -> ServiceInf
 class MdnsAdvertisement:
     """Registers TCP + UDP DNS-SD records for this identity. Close to unregister."""
 
-    def __init__(self, zc: Zeroconf, infos: list[ServiceInfo]):
+    def __init__(self, zc: Zeroconf, infos: list[ServiceInfo], addresses: list[str]):
         self._zc = zc
         self._infos = infos
+        self.addresses = addresses
 
     def close(self) -> None:
         for info in self._infos:
@@ -107,7 +201,7 @@ def advertise(bind_host: str, port: int) -> MdnsAdvertisement:
     ]
     for info in infos:
         zc.register_service(info)
-    return MdnsAdvertisement(zc, infos)
+    return MdnsAdvertisement(zc, infos, addresses)
 
 
 class _Collector(ServiceListener):
@@ -132,7 +226,7 @@ class _Collector(ServiceListener):
         pk = str(props.get("pk") or "")
         label = str(props.get("name") or name.split(".")[0])
         parsed = info.parsed_addresses()
-        host = parsed[0] if parsed else ""
+        host = preferred_hint_ip(parsed)
         port = int(props.get("tcp") or info.port or 0)
         if not host or not port:
             return

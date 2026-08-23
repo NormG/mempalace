@@ -200,6 +200,8 @@ def _mesh_listen(args, as_json: bool) -> None:
     payload = {"listening": f"{host}:{bound}", "mdns": mdns_error is None}
     if mdns_error:
         payload["mdns_error"] = mdns_error
+    elif mdns is not None:
+        payload["mdns_addresses"] = list(mdns.addresses)
     if as_json:
         print(json.dumps(payload, ensure_ascii=False), flush=True)
     else:
@@ -208,7 +210,10 @@ def _mesh_listen(args, as_json: bool) -> None:
         if mdns_error:
             print(f"  mDNS advertise failed (join still works by host:port): {mdns_error}")
         else:
+            addrs = ", ".join(mdns.addresses) if mdns is not None else ""
             print("  mDNS: _mempalace._tcp and _mempalace._udp advertised as untrusted hints")
+            if addrs:
+                print(f"  mDNS addresses: {addrs}")
     try:
         httpd._mesh_thread.join()  # type: ignore[attr-defined]
     except KeyboardInterrupt:

@@ -48,14 +48,9 @@ def _peer_get(base_url: str, token: str, path: str, params: dict = None) -> dict
     return http_request(base_url, token, path, params)
 
 
-def sync_with_peer(ls, url: str, token: str = "") -> dict:
-    """One anti-entropy round against one peer. Returns pull stats.
-
-    Never partially applies an event: artifacts are fetched and folded
-    before the event that references them, and every apply is idempotent,
-    so a crash mid-round just means the next round re-pulls the tail.
-    """
-    remote = _peer_get(url, token, "/sync/version_vector")
+def _sync_with_getter(ls, getter, *, peer_url: str) -> dict:
+    """Anti-entropy round via ``getter(path, params) -> dict``."""
+    remote = getter("/sync/version_vector")
     remote_vector = remote.get("version_vector") or {}
     remote_replica = remote.get("replica_id", "?")
     local_vector = ls.version_vector()
@@ -71,9 +66,7 @@ def sync_with_peer(ls, url: str, token: str = "") -> dict:
         origin_pulled = 0
         while after < remote_top:
             batch = (
-                _peer_get(
-                    url,
-                    token,
+                getter(
                     "/sync/ops",
                     {"origin": origin, "after": after, "limit": _PULL_BATCH},
                 ).get("events")
@@ -85,12 +78,10 @@ def sync_with_peer(ls, url: str, token: str = "") -> dict:
                 for artifact_id in event.get("artifact_ids") or []:
                     if ls.has_artifact(artifact_id):
                         continue
-                    artifact = _peer_get(url, token, "/sync/artifact", {"id": artifact_id}).get(
-                        "artifact"
-                    )
+                    artifact = getter("/sync/artifact", {"id": artifact_id}).get("artifact")
                     if not artifact:
                         raise SyncPeerError(
-                            f"{url}: peer served event {event.get('id')!r} but not "
+                            f"{peer_url}: peer served event {event.get('id')!r} but not "
                             f"its artifact {artifact_id!r}"
                         )
                     if ls.apply_remote_artifact(artifact):
@@ -103,20 +94,29 @@ def sync_with_peer(ls, url: str, token: str = "") -> dict:
             per_origin[origin] = origin_pulled
 
     return {
-        "peer_url": url,
+        "peer_url": peer_url,
         "peer_replica": remote_replica,
         "pulled_events": pulled_events,
         "pulled_artifacts": pulled_artifacts,
         "per_origin": per_origin,
-        # The peer's vector at round start — consumers (the /sync/peers
-        # estate endpoint, PalaceMind's mesh view) compute drift from it.
         "remote_version_vector": remote_vector,
-        # Node-profile advertisement riding the same fetch: the peer's own
-        # self-description plus profiles it relays for origins it knows
-        # (absent from pre-profile peers — consumers treat None as unknown).
         "remote_profile": remote.get("profile"),
         "remote_profiles": remote.get("profiles") or {},
     }
+
+
+def sync_with_peer(ls, url: str, token: str = "") -> dict:
+    """One anti-entropy round against one peer. Returns pull stats.
+
+    Never partially applies an event: artifacts are fetched and folded
+    before the event that references them, and every apply is idempotent,
+    so a crash mid-round just means the next round re-pulls the tail.
+    """
+    return _sync_with_getter(
+        ls,
+        lambda path, params=None: _peer_get(url, token, path, params),
+        peer_url=url,
+    )
 
 
 def sync_all(ls, palace_path: str, transport=None) -> list[dict]:
@@ -128,9 +128,16 @@ def sync_all(ls, palace_path: str, transport=None) -> list[dict]:
     for peer in transport.peers():
         name = peer.get("name") or peer.get("url") or "?"
         try:
-            stats = sync_with_peer(ls, peer["url"], peer.get("token", ""))
+            if peer.get("public_key_hex"):
+                stats = _sync_with_getter(
+                    ls,
+                    lambda path, params=None, _peer=peer: transport.request(_peer, path, params),
+                    peer_url=peer.get("url") or name,
+                )
+            else:
+                stats = sync_with_peer(ls, peer["url"], peer.get("token", ""))
             stats["peer_name"] = name
             results.append(stats)
-        except (TransportError, ValueError) as exc:
+        except (TransportError, ValueError, KeyError, OSError) as exc:
             results.append({"peer_name": name, "peer_url": peer.get("url"), "error": str(exc)})
     return results

@@ -26,7 +26,8 @@ Commands:
     mempalace mesh join --to HOST:PORT    Offer identity as pending (not a member)
     mempalace mesh pair ...               Admit a peer after confirming its fingerprint
     mempalace mesh members                List the local membership set
-    mempalace mesh listen                 TLS listener: join offers + member ping
+    mempalace mesh listen                 TLS listener: join offers + member ping + replica sync
+    mempalace mesh sync                   Pull logstream ops from admitted mesh members
     mempalace mesh discover               mDNS address hints (not membership)
 
 Examples:
@@ -3281,6 +3282,11 @@ def main():
     )
     p_mesh_listen.add_argument("--host", default="0.0.0.0", help="Bind address")
     p_mesh_listen.add_argument("--port", type=int, default=17832, help="TCP port (default 17832)")
+    p_mesh_listen.add_argument(
+        "--palace",
+        default=None,
+        help="Palace dir whose logstream /sync/* serves (default: config/env)",
+    )
     p_mesh_listen.add_argument("--json", action="store_true", help="JSON output")
     p_mesh_discover = mesh_sub.add_parser(
         "discover", help="Browse mDNS _mempalace hints (not membership)"
@@ -3299,6 +3305,15 @@ def main():
     p_mesh_ping.add_argument("--name", default=None, help="Admitted peer name (for TLS pin)")
     p_mesh_ping.add_argument("--pubkey", default=None, help="Admitted peer public key hex")
     p_mesh_ping.add_argument("--json", action="store_true", help="JSON output")
+    p_mesh_sync = mesh_sub.add_parser(
+        "sync", help="Pull logstream ops from admitted mesh members (no bearer token)"
+    )
+    p_mesh_sync.add_argument(
+        "--palace",
+        default=None,
+        help="Local palace dir to fold remote ops into (default: config/env)",
+    )
+    p_mesh_sync.add_argument("--json", action="store_true", help="JSON output")
 
     # logstream (RFC 003 agent coordination)
     p_logstream = sub.add_parser(

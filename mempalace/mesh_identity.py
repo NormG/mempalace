@@ -42,6 +42,7 @@ from .config import sanitize_name
 IDENTITY_SCHEMA = "mempalace.mesh.identity.v1"
 MEMBERS_SCHEMA = "mempalace.mesh.members.v1"
 PENDING_SCHEMA = "mempalace.mesh.pending.v1"
+ENDPOINTS_SCHEMA = "mempalace.mesh.endpoints.v1"
 ALGORITHM = "Ed25519"
 SPEC = "RFC 8032"
 
@@ -49,6 +50,7 @@ SEED_FILENAME = "ed25519.seed"
 IDENTITY_FILENAME = "identity.json"
 MEMBERS_FILENAME = "members.json"
 PENDING_FILENAME = "pending.json"
+ENDPOINTS_FILENAME = "endpoints.json"
 
 _PUBKEY_HEX_LEN = 64
 _FINGERPRINT_HEX_LEN = 16
@@ -301,6 +303,52 @@ def is_member(public_key_hex: str) -> bool:
     """True iff this public key is in the local membership set."""
     want = normalize_public_key(public_key_hex)
     return any(m.public_key_hex == want for m in list_members())
+
+
+def remember_endpoint(public_key_hex: str, host: str, port: int) -> None:
+    """Last-seen join address for a member. Hint only; not admission."""
+    from datetime import datetime, timezone
+
+    key = normalize_public_key(public_key_hex)
+    host = (host or "").strip()
+    port = int(port)
+    if not host or port <= 0:
+        return
+    path = mesh_dir() / ENDPOINTS_FILENAME
+    data = {"schema": ENDPOINTS_SCHEMA, "endpoints": {}}
+    if path.exists():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("endpoints"), dict):
+                data["endpoints"] = loaded["endpoints"]
+        except (ValueError, OSError):
+            pass
+    data["endpoints"][key] = {
+        "host": host,
+        "port": port,
+        "seen_at": datetime.now(timezone.utc).isoformat(),
+    }
+    mesh_dir().mkdir(parents=True, exist_ok=True)
+    _atomic_write_text(path, json.dumps(data, indent=2) + "\n", mode=0o644)
+
+
+def lookup_endpoint(public_key_hex: str) -> dict | None:
+    """Return {host, port} last seen for this key, or None."""
+    path = mesh_dir() / ENDPOINTS_FILENAME
+    if not path.exists():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        rec = (data.get("endpoints") or {}).get(normalize_public_key(public_key_hex))
+    except (ValueError, TypeError, KeyError, OSError):
+        return None
+    if not isinstance(rec, dict):
+        return None
+    host = rec.get("host")
+    port = rec.get("port")
+    if not host or not port:
+        return None
+    return {"host": str(host), "port": int(port)}
 
 
 def pair_member(

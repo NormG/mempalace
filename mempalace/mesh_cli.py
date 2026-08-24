@@ -28,6 +28,7 @@ def run_mesh_command(args) -> None:
         "discover": lambda: _mesh_discover(args, as_json),
         "join": lambda: _mesh_join(args, as_json),
         "ping": lambda: _mesh_ping(args, as_json),
+        "sync": lambda: _mesh_sync(args, as_json),
     }
     handler = handlers.get(args.mesh_action)
     if handler is None:
@@ -181,6 +182,20 @@ def _mesh_pending(as_json: bool) -> None:
     print("  Admit with: mempalace mesh pair --name HOST --confirm-fingerprint FP")
 
 
+def _palace_path(args) -> str:
+    import os
+
+    from .config import MempalaceConfig
+
+    explicit = getattr(args, "palace", None)
+    if explicit:
+        return os.path.expanduser(explicit)
+    env = os.environ.get("MEMPALACE_PALACE_PATH")
+    if env:
+        return os.path.expanduser(env)
+    return MempalaceConfig().palace_path
+
+
 def _mesh_listen(args, as_json: bool) -> None:
     from .mesh_identity import get_identity
     from .mesh_mdns import advertise
@@ -188,8 +203,9 @@ def _mesh_listen(args, as_json: bool) -> None:
 
     host = getattr(args, "host", None) or "0.0.0.0"
     port = int(getattr(args, "port", None) or DEFAULT_MESH_PORT)
+    palace_path = _palace_path(args)
     get_identity(create=False)
-    httpd = start_mesh_server(host, port)
+    httpd = start_mesh_server(host, port, palace_path=palace_path)
     bound = httpd.server_address[1]
     mdns = None
     mdns_error = None
@@ -197,20 +213,22 @@ def _mesh_listen(args, as_json: bool) -> None:
         mdns = advertise(host, bound)
     except Exception as exc:  # noqa: BLE001 — discovery must not take down the listener
         mdns_error = str(exc)
-    payload = {"listening": f"{host}:{bound}", "mdns": mdns_error is None}
+    payload = {"listening": f"{host}:{bound}", "mdns": mdns_error is None, "palace": palace_path}
+    mdns_addrs = list(getattr(mdns, "addresses", []) or []) if mdns is not None else []
     if mdns_error:
         payload["mdns_error"] = mdns_error
     elif mdns is not None:
-        payload["mdns_addresses"] = list(mdns.addresses)
+        payload["mdns_addresses"] = mdns_addrs
     if as_json:
         print(json.dumps(payload, ensure_ascii=False), flush=True)
     else:
         print(f"  listening {host}:{bound}", flush=True)
         print("  POST /mesh/join queues pending. GET /mesh/ping is members only.")
+        print(f"  palace: {palace_path}")
         if mdns_error:
             print(f"  mDNS advertise failed (join still works by host:port): {mdns_error}")
         else:
-            addrs = ", ".join(mdns.addresses) if mdns is not None else ""
+            addrs = ", ".join(mdns_addrs)
             print("  mDNS: _mempalace._tcp and _mempalace._udp advertised as untrusted hints")
             if addrs:
                 print(f"  mDNS addresses: {addrs}")
@@ -296,3 +314,34 @@ def _mesh_ping(args, as_json: bool) -> None:
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return
     print(f"  ping ok  peer={result.get('self')}  members={result.get('members')}")
+
+
+def _mesh_sync(args, as_json: bool) -> None:
+    import os
+
+    from .logstream import LOGSTREAM_DB_FILENAME, Logstream
+    from .logsync import sync_all
+    from .mesh_server import MeshHttpsTransport
+
+    palace_path = _palace_path(args)
+    ls = Logstream(db_path=os.path.join(palace_path, LOGSTREAM_DB_FILENAME))
+    try:
+        results = sync_all(ls, palace_path, transport=MeshHttpsTransport(palace_path))
+    finally:
+        ls.close()
+    if as_json:
+        print(json.dumps(results, indent=2, ensure_ascii=False))
+        return
+    if not results:
+        print("  sync: no mesh members with a reachable URL")
+        return
+    for stats in results:
+        name = stats.get("peer_name") or stats.get("peer_url") or "?"
+        if stats.get("error"):
+            print(f"  {name}: ERROR {stats['error']}")
+            continue
+        print(
+            f"  {name} ({stats.get('peer_replica', '?')}): "
+            f"+{stats.get('pulled_events', 0)} events, "
+            f"+{stats.get('pulled_artifacts', 0)} artifacts"
+        )
